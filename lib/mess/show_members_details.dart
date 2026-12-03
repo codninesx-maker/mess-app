@@ -313,7 +313,7 @@ class _ShowMembersDetailsScreenState extends State<ShowMembersDetailsScreen> {
               .from('mess_setup')
               .select('id')
               .eq('owner_id', currentUserId)
-              .order('created_at', ascending: false)
+              .order('created_at', ascending: true)
               .limit(1)
               .maybeSingle();
           targetMessId = setupRow?['id']?.toString();
@@ -1083,7 +1083,7 @@ class _ShowMembersDetailsScreenState extends State<ShowMembersDetailsScreen> {
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
                   Text(
-                    '৳${totalPaidFromLedger.round()}',
+                    '${totalPaidFromLedger.round()}',
                     style: const TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.bold,

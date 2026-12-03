@@ -32,6 +32,19 @@ class _OccupiedRoomsTabState extends State<OccupiedRoomsTab> {
   String _setupCacheKey(String scopeKey) => '${_cacheSetupPrefix}_$scopeKey';
   String _membersCacheKey(String scopeKey) => '${_cacheMembersPrefix}_$scopeKey';
 
+  Set<String> _leavingRooms = {};
+  static const String _cacheLeavingPrefix = 'offline_cache_occupied_rooms_leaving';
+  String _leavingCacheKey(String scopeKey) => '${_cacheLeavingPrefix}_$scopeKey';
+
+  String _resolveScopeKey(String userId, {String? messId}) {
+    final cleanMessId = messId?.trim();
+    if (cleanMessId != null && cleanMessId.isNotEmpty) {
+      return cleanMessId;
+    }
+    return 'owner_$userId';
+  }
+
+
   @override
   void initState() {
     super.initState();
@@ -75,6 +88,75 @@ class _OccupiedRoomsTabState extends State<OccupiedRoomsTab> {
     }
   }
 
+  Future<Set<String>> _loadCachedLeavingRooms(String scopeKey) async {
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      final raw = prefs.getString(_leavingCacheKey(scopeKey));
+      if (raw == null) return {};
+      final List decoded = jsonDecode(raw) as List;
+      return decoded.map((e) => e.toString()).toSet();
+    } catch (e) {
+      debugPrint("Error reading cached leaving rooms: $e");
+      return {};
+    }
+  }
+
+  Future<void> _saveLeavingRoomsLocally(String scopeKey) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _leavingCacheKey(scopeKey),
+      jsonEncode(_leavingRooms.toList()),
+    );
+  }
+
+  Future<void> _toggleLeavingIntent(String roomNo) async {
+    final bool isNowLeaving = !_leavingRooms.contains(roomNo);
+    setState(() {
+      if (isNowLeaving) {
+        _leavingRooms.add(roomNo);
+      } else {
+        _leavingRooms.remove(roomNo);
+      }
+    });
+
+    final currentUserId = _supabase.auth.currentUser?.id;
+    if (currentUserId != null) {
+      final scopeKey = _resolveScopeKey(
+        currentUserId,
+        messId: _resolvedMessId ?? widget.messId,
+      );
+      await _saveLeavingRoomsLocally(scopeKey);
+    }
+
+    // Optional: sync to mess_rooms if you have a boolean column like `is_leaving`
+    try {
+      final effectiveMessId = (_resolvedMessId ?? widget.messId)?.trim();
+      var query = _supabase
+          .from('mess_rooms')
+          .update({'is_leaving': isNowLeaving})
+          .eq('occupied_rooms', roomNo);
+      if (effectiveMessId != null && effectiveMessId.isNotEmpty) {
+        query = query.eq('mess_id', effectiveMessId);
+      }
+      await query;
+    } catch (_) {
+      // Safe fallback if `is_leaving` column isn't added yet—local state still works
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            isNowLeaving
+                ? 'Room $roomNo marked as leaving (month-end)'
+                : 'Room $roomNo leaving mark removed',
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
   Future<void> _fetchOccupiedRooms() async {
     if (mounted) setState(() => _isLoading = true);
     try {
@@ -90,7 +172,9 @@ class _OccupiedRoomsTabState extends State<OccupiedRoomsTab> {
         targetMessId = null;
       }
 
-      String cacheScopeKey = targetMessId ?? 'owner_$currentUserId';
+      String cacheScopeKey = _resolveScopeKey(currentUserId, messId: targetMessId);
+      Set<String> loadedLeavingRooms = await _loadCachedLeavingRooms(cacheScopeKey);
+
       Map<String, dynamic>? setupResponse;
       List membersResponse = [];
 
@@ -112,7 +196,11 @@ class _OccupiedRoomsTabState extends State<OccupiedRoomsTab> {
         if (targetMessId == null) {
           targetMessId = setupResponse?['id']?.toString();
           if (targetMessId != null && targetMessId.isNotEmpty) {
-            cacheScopeKey = targetMessId;
+            cacheScopeKey = _resolveScopeKey(currentUserId, messId: targetMessId);
+            final messLeaving = await _loadCachedLeavingRooms(cacheScopeKey);
+            if (messLeaving.isNotEmpty) {
+              loadedLeavingRooms = messLeaving;
+            }
           }
         }
 
@@ -158,6 +246,7 @@ class _OccupiedRoomsTabState extends State<OccupiedRoomsTab> {
           _occupiedRoomNumbers = occupiedRooms;
           _roomOccupantsMap = occupantsMap;
           _totalRoomsCount = totalRooms;
+          _leavingRooms = loadedLeavingRooms;
           _isLoading = false;
         });
       }
@@ -690,11 +779,14 @@ class _OccupiedRoomsTabState extends State<OccupiedRoomsTab> {
                   ),
                   const SizedBox(height: 12),
                   // Color Legend
-                  Row(
+                  // In the legend Row:
+                  Wrap(
+                    spacing: 16,
+                    runSpacing: 6,
                     children: [
                       _buildLegendDot(Colors.blue, 'Single Occupant'),
-                      const SizedBox(width: 16),
-                      _buildLegendDot(Colors.orange, '2+ / Transition Room'),
+                      _buildLegendDot(Colors.orange, '2+ / Transition'),
+                      _buildLegendDot(Colors.red, 'Leaving / Month-End'),
                     ],
                   ),
                 ],
@@ -715,11 +807,16 @@ class _OccupiedRoomsTabState extends State<OccupiedRoomsTab> {
                 final roomNo = _occupiedRoomNumbers[index];
                 final occupants = _roomOccupantsMap[roomNo] ?? [];
                 final bool isMultiOccupant = occupants.length > 1;
-                final Color roomColor = isMultiOccupant ? Colors.orange : Colors.blue;
+                final bool isLeaving = _leavingRooms.contains(roomNo);
+
+                final Color roomColor = isLeaving
+                    ? Colors.red
+                    : (isMultiOccupant ? Colors.orange : Colors.blue);
 
                 return InkWell(
                   borderRadius: BorderRadius.circular(10),
                   onTap: () => _handleRoomTap(roomNo, occupants),
+                  onLongPress: () => _toggleLeavingIntent(roomNo),
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 6),
                     alignment: Alignment.center,
@@ -742,7 +839,16 @@ class _OccupiedRoomsTabState extends State<OccupiedRoomsTab> {
                             color: roomColor,
                           ),
                         ),
-                        if (isMultiOccupant)
+                        if (isLeaving)
+                          const Text(
+                            'Leaving',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.red,
+                            ),
+                          )
+                        else if (isMultiOccupant)
                           Text(
                             '${occupants.length} members',
                             style: TextStyle(
